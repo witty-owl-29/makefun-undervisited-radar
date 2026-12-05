@@ -1,201 +1,147 @@
-# Undervisited Radar: ranks under-visited games by breakout probability
-# (gradient-boosted trees over trend/projection features; list length
-# maximises expected DCG). Usage: main.py <in> <out> or /input -> /output.
-import glob, json, os, sys
-from bisect import bisect_left
-from math import exp, isfinite, log, log1p, log2, sqrt
-from statistics import median
-
-F0 = -3.5023
-TREES = [[31,.15,[25,1.24,[13,1.82,-.08,.02],[18,-.02,-.02,.25]],[6,.9,[11,.33,.08,1.03],-.03]],[26,-.05,[29,6.64,[13,1.81,-.08,.05],[1,5.49,.21,-.01]],[7,-.28,-.03,[32,-2.12,.05,.65]]],[17,-.16,[25,1.31,[13,1.82,-.08,.02],[20,.37,.18,-.04]],[7,-.3,-.04,[21,.43,-.03,.38]]],[17,-.16,[22,.5,[11,1.17,-.08,.03],[29,5.73,-.03,.19]],[7,-.3,-.04,[21,.43,-.03,.27]]],[17,-.16,[22,.5,[27,2.36,-.08,-.01],[18,-.02,-.03,.17]],[13,.72,[4,.25,-.05,.06],[28,0,-.03,.24]]],[17,-.16,[29,6.83,[13,1.82,-.08,.04],[5,.73,-.04,.18]],[8,.52,-.03,[21,.43,-.03,.18]]],[26,-.05,[29,6.64,[18,0,-.09,-.02],[0,6.32,.16,-.02]],[5,.5,.18,[18,.02,-.04,.08]]],[17,-.16,[10,.11,[11,.45,-.02,.15],[9,.19,-.02,-.09]],[11,.45,[16,-.29,-.04,.08],[5,.65,.17,0]]],[16,-1.44,[29,6.83,[13,1.81,-.08,.03],[20,.42,.15,-.04]],[7,-.3,-.06,[24,6.85,.14,-.02]]],[15,-2.55,[18,.14,[5,.18,-.02,-.09],[24,4.45,-.07,.06]],[7,-.43,-.08,[11,.45,0,.14]]],[21,.37,[9,.1,[19,0,.05,-.03],-.08],[7,-.43,-.08,[18,-.17,-.07,.11]]],[26,.36,[13,1.18,[24,6.21,-.08,-.01],[8,.48,-.06,.07]],[5,.5,.13,.02]],[21,.37,[20,.26,[2,-.01,-.07,.1],-.08],[7,-.43,-.07,[18,-.17,-.06,.09]]],[8,.48,[9,.17,[3,.01,-.04,.07],-.09],[11,.45,[30,.95,-.07,.04],[18,-.02,-.02,.11]]],[21,.37,[20,.26,[2,-.01,-.06,.1],-.08],[7,-.43,-.07,[11,.45,-.01,.09]]],[18,0,[1,6.57,[23,.55,-.09,.02],[18,-.17,-.04,.07]],[14,4.1,[12,2.86,.01,.11],-.07]]]
-W = [1 / log2(i + 2) for i in range(10)]
-WC = [0.0]
-for _w in W:
-    WC.append(WC[-1] + _w)
-
-def clip(x, a, b):
-    return a if x < a else (b if x > b else x)
-
-def num(x, default=0.0):
-    try:
-        v = float(x)
-    except (TypeError, ValueError):
-        return default
-    return v if isfinite(v) else default
-
-def slope(d, lo=0, hi=None, l1=False):
-    pts = [(i, log1p(d[i]) if l1 else log(d[i]))
-           for i in range(lo, len(d) if hi is None else hi) if l1 or d[i] > 0]
-    n = len(pts)
-    if n < 2:
-        return 0.0
-    mx = sum(p[0] for p in pts) / n
-    my = sum(p[1] for p in pts) / n
-    den = sum((p[0] - mx) ** 2 for p in pts)
-    return sum((p[0] - mx) * (p[1] - my) for p in pts) / den if den > 0 else 0.0
-
-def theil(d):
-    pts = [(i, log(d[i])) for i in range(len(d)) if d[i] > 0]
-    ss = [(pts[j][1] - pts[i][1]) / (pts[j][0] - pts[i][0])
-          for i in range(len(pts)) for j in range(i + 1, len(pts))]
-    return (median(ss) if ss else 0.0), len(pts)
-
-def proj(lvl, r0, drift, hl):
-    lam = 0.5 ** (1.0 / hl)
-    return lvl * sum(exp((t + 1) * drift + (r0 - drift) * (1 - lam ** (t + 1)) / (1 - lam))
-                     for t in range(30))
-
-def pct(sl, val):
-    return bisect_left(sl, val) / max(1, len(sl))
-
-def prob_of(f):
-    z = F0
-    for t in TREES:
-        nd = t
-        while isinstance(nd, list):
-            nd = nd[2] if f[nd[0]] <= nd[1] else nd[3]
-        z += nd
-    return 1.0 / (1.0 + exp(-clip(z, -30, 30)))
-
-def choose_k(ps):
-    # Expected DCG for each list length k under independent breakouts.
-    # D = Poisson-binomial dist of total breakouts; for pick i, the dist
-    # of breakouts among the other games is D with Bernoulli(ps[i])
-    # deconvolved out, giving E[score(k)] = sum_i W[i]*ps[i]*E[1/WC[..]].
-    dist = [1.0]
-    for p in ps:
-        nd = [0.0] * (min(45, len(dist)) + 1)
-        for i, pr in enumerate(dist):
-            nd[i] += pr * (1 - p)
-            if i + 1 < len(nd):
-                nd[i + 1] += pr * p
-        dist = nd
-    best_k = 0
-    best = dist[0]
-    for k in range(1, 11):
-        if k > len(ps):
-            break
-        tot = 0.0
-        for i in range(k):
-            p = ps[i]
-            dm = [0.0] * len(dist)
-            dm[0] = dist[0] / (1 - p)
-            for h in range(1, len(dist)):
-                dm[h] = (dist[h] - dm[h - 1] * p) / (1 - p)
-            tot += W[i] * p * sum(dm[b] / WC[max(k, min(b + 1, 10))]
-                                  for b in range(len(dm)))
-        if tot > best:
-            best = tot
-            best_k = k
-    return best_k
-
-def rank_snapshot(data):
-    games = []
-    seen = set()
-    raw = data.get("games") if isinstance(data, dict) else None
-    if isinstance(raw, list):
-        for g in raw:
-            if not isinstance(g, dict):
-                continue
-            gid = g.get("id")
-            if not isinstance(gid, str) or not gid or gid in seen:
-                continue
-            seen.add(gid)
-            d = g.get("daily_visits")
-            d = [max(0.0, num(x)) for x in d] if isinstance(d, list) else []
-            games.append((gid, max(0.0, num(g.get("visits"))),
-                          max(0.0, num(g.get("favorites"))),
-                          max(0.0, num(g.get("avg_session_min"))),
-                          num(g.get("days_since_release"), 14), d or [0.0]))
-    est = [g for g in games if g[1] >= 25000]
-    drift = median([slope(g[5], l1=True) for g in est]) if est else 0.0
-    elig = [g for g in games if g[1] < 25000]
-    if not elig:
-        return []
-    pps = []
-    for g in elig:
-        d = g[5]
-        ts, na = theil(d)
-        m3 = sum(d[-3:]) / min(3, len(d))
-        lvl = max(median(d[-5:]), 0.4 * m3)
-        need = max(1.0, 100000 - g[1])
-        w = na / (na + 4.0)
-        tss = ts * w + 0.03 * (1 - w)
-        pc = lambda r, h: log((proj(lvl, r, drift, h) + 1) / need)
-        r0s = clip(tss, -0.05, 0.35)
-        pps.append((ts, na, tss, m3, lvl, need, pc(r0s, 12), pc(r0s, 10000)))
-    if len(elig) < 8:
-        # Percentile features are meaningless for a handful of games;
-        # fall back to the raw growth projection.
-        cand = sorted(((g[0], pp[7]) for g, pp in zip(elig, pps) if pp[7] > 0),
-                      key=lambda t: -t[1])
-        return [c[0] for c in cand[:10]]
-    tss_l = sorted(pp[0] for pp in pps)
-    m3s_l = sorted(sum(g[5][-3:]) for g in elig)
-    favs_l = sorted(g[2] / max(1.0, g[1]) for g in elig)
-    sesss_l = sorted(g[3] for g in elig)
-    pcs_l = sorted(pp[6] for pp in pps)
-    scored = []
-    for g, pp in zip(elig, pps):
-        gid, v, fav, sess, age, d = g
-        ts, na, tss, m3, lvl, need, pc12s, pc60 = pp
-        n = len(d)
-        av = [x for x in d if x > 0]
-        base = max(median(d[:max(1, n - 3)]) if n > 3 else median(d), 1.0)
-        mj = max([log(d[i] / d[i - 1]) for i in range(1, n)
-                  if d[i] > 0 and d[i - 1] > 0] + [0.0])
-        tp = sum(1 for i in range(1, n) if d[i] > 0 and d[i - 1] > 0)
-        inc = sum(1 for i in range(1, n) if d[i] > d[i - 1] > 0)
-        mu = sum(av) / len(av) if av else 0.0
-        cv = sqrt(sum((x - mu) ** 2 for x in av) / len(av)) / mu if mu > 0 else 0.0
-        favr = fav / max(1.0, v)
-        r0 = clip(ts, -0.05, 0.35)
-        stayz = pct(favs_l, favr) + pct(sesss_l, sess)
-        young = age <= 4
-        lm3 = log1p(m3)
-        lsess = log1p(sess)
-        hl = 4 + 14 * min(1.0, max(0.0, (favr * 10 + lsess / 2) / 2))
-        pc = lambda r, h: log((proj(lvl, r, drift, h) + 1) / need)
-        C = lambda x: clip(x, -0.6, 0.6)
-        f = [
-            lm3, log1p(lvl), C(slope(d)), C(slope(d, 0, max(0, n - 3))),
-            sum(1 for x in d if x > 2.5 * base) / 14.0,
-            sum(sorted(d)[-2:]) / sum(d) if sum(d) > 0 else 0.0, clip(mj, 0, 4),
-            clip(log((d[-1] + 1) / (max(d) + 1)), -3, 0),
-            inc / tp if tp else 0.5, clip(cv, 0, 3), len(av) / 14.0,
-            favr * 10, lsess, stayz, log1p(age), log((m3 * 30 + 30) / need),
-            pc(r0, 5), pc(r0, 30), drift * 10, C(ts - drift),
-            pct(tss_l, ts), pct(m3s_l, m3), age == 1,
-            C(slope(d, l1=True)), log1p(mu) if av else 0.0,
-            young * stayz, pc(r0, hl), favr * 10 * lsess,
-            young * drift * 10, young * (lm3 + stayz),
-            pct(pcs_l, pc12s), pc60,
-            pc(clip(tss - 0.35 / sqrt(max(1, na)), -0.05, 0.35), 12),
-        ]
-        scored.append((gid, prob_of(f)))
-    scored.sort(key=lambda t: -t[1])
-    ps_raw = [p for _, p in scored]
-    if drift <= -0.016 and sum(ps_raw) < 3.6 and ps_raw[0] < 0.65:
-        return []
-    ps = [min(0.95, p) for p in ps_raw]
-    return [scored[i][0] for i in range(choose_k(ps))]
-
-def process(in_path, out_path):
-    ranked = []
-    try:
-        with open(in_path, encoding="utf-8") as fh:
-            ranked = rank_snapshot(json.load(fh))
-    except Exception:
-        ranked = []
-    with open(out_path, "w") as fh:
-        json.dump({"ranked": ranked}, fh)
-
-if __name__ == "__main__":
-    argv = sys.argv
-    if len(argv) >= 3:
-        process(argv[1], argv[2])
-    else:
-        for path in sorted(glob.glob("/input/*.in")):
-            os.makedirs("/output", exist_ok=True)
-            stem = os.path.splitext(os.path.basename(path))[0]
-            process(path, os.path.join("/output", stem + ".out"))
+import sys,os,json,math
+F0=-3.5023
+T=[(17,0.15,(21,1.24,(12,1.83,-0.08,0.02),(19,-0.02,-0.02,0.25)),(4,0.9,(24,0.33,0.08,1.03),-0.03)),
+(15,-0.05,(20,6.65,(12,1.81,-0.08,0.05),(23,5.49,0.21,-0.01)),(5,-0.28,-0.03,(18,-2.12,0.05,0.65))),
+(10,-0.16,(1,5.58,(12,1.83,-0.08,0.04),(24,0.48,-0.04,0.2)),(5,-0.3,-0.04,(14,0.69,-0.03,0.38))),
+(10,-0.16,(22,0.5,(28,0.97,-0.08,0.04),(20,5.74,-0.03,0.19)),(5,-0.3,-0.04,(14,0.69,-0.03,0.27))),
+(10,-0.16,(1,5.58,(12,1.83,-0.08,0.03),(24,0.48,-0.03,0.18)),(12,0.73,(2,1.52,-0.05,0.05),(19,-0.01,-0.03,0.24))),
+(10,-0.16,(21,1.31,(26,0.02,-0.09,-0.03),(13,0.46,0.17,-0.03)),(6,0.52,-0.03,(14,0.7,-0.04,0.18))),
+(15,-0.05,(20,6.65,(12,1.81,-0.07,0.04),(2,6.32,0.15,-0.03)),(3,0.5,0.18,(26,0.02,-0.04,0.08))),
+(10,-0.16,(22,0.5,(16,2.36,-0.08,-0.0),(13,0.52,0.17,-0.02)),(24,0.45,(14,0.84,-0.07,0.07),(3,0.65,0.17,0.0))),
+(9,-1.44,(8,0.11,(24,0.45,-0.02,0.15),(16,2.36,-0.08,-0.01)),(5,-0.3,-0.06,(27,6.85,0.14,-0.02))),
+(11,-2.55,(26,0.14,(3,0.18,-0.02,-0.09),(27,4.45,-0.07,0.06)),(5,-0.43,-0.08,(24,0.45,-0.0,0.14))),
+(11,-2.55,(26,0.14,(3,0.18,-0.02,-0.09),(7,0.21,0.05,-0.07)),(5,-0.43,-0.07,(26,-0.17,-0.06,0.1))),
+(15,0.36,(12,1.19,(27,6.21,-0.08,-0.01),(26,0.14,-0.03,0.09)),(3,0.5,0.13,0.02)),
+(11,-2.55,(26,0.14,(3,0.18,-0.02,-0.09),(25,2.8,0.07,-0.06)),(5,-0.43,-0.07,(26,-0.17,-0.06,0.09))),
+(11,-2.55,(26,0.14,(3,0.18,-0.02,-0.09),(27,4.45,-0.06,0.05)),(5,-0.43,-0.07,(24,0.45,-0.01,0.09))),
+(15,0.36,(8,0.11,(24,0.45,-0.02,0.13),(9,-1.76,-0.07,0.0)),(3,0.5,0.11,0.01)),
+(26,0.0,(23,6.57,(0,0.55,-0.09,0.02),(26,-0.17,-0.04,0.07)),(25,4.1,(29,0.7,0.02,0.12),-0.07))]
+W=[1/math.log2(i+1) for i in range(1,11)]
+C=[0]
+for w in W:C.append(C[-1]+w)
+def cl(x,a,b):return a if x<a else b if x>b else x
+def mn(a):return sum(a)/len(a) if a else 0
+def md(a):
+ if not a:return 0
+ s=sorted(a);m=len(s);return s[m//2] if m%2 else (s[m//2-1]+s[m//2])/2
+def sl(xs,ys):
+ n=len(xs)
+ if n<2:return 0
+ mx=mn(xs);my=mn(ys);d=sum((x-mx)**2 for x in xs)
+ return sum((x-mx)*(y-my) for x,y in zip(xs,ys))/d if d>0 else 0
+def pj(lv,r0,dr,H):
+ c=lv;t=0
+ for i in range(30):
+  c*=math.exp(cl(dr+(r0-dr)*(0.5**(i/H)),-0.2,0.45));t+=c
+ return t
+def pc(a):
+ n=len(a);o=sorted(range(n),key=lambda i:a[i]);r=[0]*n;i=0
+ while i<n:
+  j=i
+  while j+1<n and a[o[j+1]]==a[o[i]]:j+=1
+  v=(i+0.5*(j-i+1))/n
+  for k in range(i,j+1):r[o[k]]=v
+  i=j+1
+ return r
+def pb(a):
+ f=[1]
+ for p in a:
+  g=[0]*(len(f)+1)
+  for i,v in enumerate(f):g[i]+=v*(1-p);g[i+1]+=v*p
+  f=g
+ return f
+def ck(a):
+ n=len(a);m=min(n,15);tp=a[:m];tl=pb(a[m:]);km=min(10,n)
+ cc=[[0]*(km+1) for _ in range(m)]
+ for s in range(m):
+  for k in range(1,km+1):cc[s][k]=sum(q/C[max(k,min(1+s+t,10))] for t,q in enumerate(tl))
+ ex=[pb([tp[j] for j in range(m) if j!=i]) for i in range(km)]
+ es=[pb(tp)[0]*tl[0]]
+ for k in range(1,km+1):
+  e=0
+  for i in range(k):e+=W[i]*a[i]*sum(q*cc[h][k] for h,q in enumerate(ex[i]))
+  es.append(e)
+ mx=max(es);return max(k for k,e in enumerate(es) if e>=mx-0.001)
+def sg(x):return 1/(1+math.exp(-cl(x,-30,30)))
+def ev(t,x):
+ while isinstance(t,tuple):t=t[2] if x[t[0]]<=t[1] else t[3]
+ return t
+def ws(d,k):
+ hi=len(d)-3*k
+ return sum(d[max(0,hi-3):hi]) if hi>0 else 0
+def solve(s):
+ try:
+  gs=s["games"]
+  if not isinstance(gs,list):raise ValueError
+  seen=set();U=[]
+  for g in gs:
+   if not isinstance(g,dict) or not isinstance(g["id"],str):raise ValueError
+   if g["id"] in seen:continue
+   seen.add(g["id"]);U.append(g)
+  ds=[]
+  for g in U:
+   if float(g["visits"])>=25000:
+    d=[float(z) for z in g["daily_visits"]]
+    if len(d)>=2:ds.append(sl(list(range(len(d))),[math.log1p(z) for z in d]))
+  dr=md(ds) if ds else 0
+  B=[]
+  for g in U:
+   v=float(g["visits"])
+   if v>=25000:continue
+   d=[float(z) for z in g["daily_visits"]];n=len(d)
+   fv=float(g["favorites"])/max(1,v);se=float(g["avg_session_min"]);ag=float(g["days_since_release"])
+   ax=[i for i,z in enumerate(d) if z>0];ay=[math.log(d[i]) for i in ax];na=len(ax)
+   ts=md([(ay[b]-ay[a])/(ax[b]-ax[a]) for a in range(na) for b in range(a+1,na)]) if na>=2 else 0
+   s1=sl(list(range(n)),[math.log1p(z) for z in d]) if n>=2 else 0
+   m3=mn(d[-3:]);lv=max(md(d[-5:]),0.4*m3);nd=max(1,100000-v);sm=sum(d)
+   r3=math.log((ws(d,0)+3)/(ws(d,1)+3))
+   jm=math.log((m3+1)/max(1,md(d[:-3]) if n>3 else md(d) if n else 0))
+   t2=sum(sorted(d)[-2:])/sm if sm>0 else 0
+   mj=max([math.log(d[i]/d[i-1]) for i in range(1,n) if d[i]>0 and d[i-1]>0],default=0)
+   pk=max(range(n),key=lambda i:d[i]) if n else 0
+   pp=min(0,math.log((d[-1]+1)/(d[pk]+1))) if n else 0
+   pr=[(d[i-1],d[i]) for i in range(1,n) if d[i]>0 and d[i-1]>0]
+   ic=sum(1 for a,b in pr if b>a)/len(pr) if pr else 0
+   av=[d[i] for i in ax];ma=mn(av)
+   cv=math.sqrt(mn([(z-ma)**2 for z in av]))/ma if av and ma>0 else 0
+   nz=na/n if n else 0
+   rt=cl(ts,-0.05,0.35)
+   p5=math.log((pj(lv,rt,dr,5)+1)/nd);p30=math.log((pj(lv,rt,dr,30)+1)/nd)
+   fc=math.log((m3*30+30)/nd)
+   w=na/(na+4);th=ts*w+0.03*(1-w);rh=cl(th,-0.05,0.35)
+   p12=math.log((pj(lv,rh,dr,12)+1)/nd)
+   hl=4+14*cl((fv*10+math.log1p(se)/2)/2,0,1)
+   pst=math.log((pj(lv,rt,dr,hl)+1)/nd)
+   sab=fv*10*math.log1p(se)
+   p60=math.log((pj(lv,rh,dr,10000)+1)/nd)
+   pl=math.log((pj(lv,cl(th-0.35/math.sqrt(max(1,na)),-0.05,0.35),dr,12)+1)/nd)
+   B.append([g["id"],ts,p12,fv,se,m3,s1,r3,jm,t2,mj,pp,ic,cv,nz,p5,p30,fc,pst,sab,p60,pl,lv,ag,ma])
+  if not B:return []
+  pf=pc([b[3] for b in B]);ps=pc([b[4] for b in B]);pt=pc([b[1] for b in B]);pm=pc([b[5] for b in B])
+  rows=[]
+  for i,b in enumerate(B):
+   sz=pf[i]+ps[i];yg=1 if b[23]<=4 else 0;lm=math.log1p(b[5])
+   rows.append([b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15],b[16],b[17],sz,pt[i],pm[i],b[18],b[19],b[20],b[21],yg*dr*10,yg*(lm+sz),yg*sz,1 if b[23]==1 else 0,math.log1p(b[22]),b[3]*10,math.log1p(b[23]),dr*10,math.log1p(b[24]),pf[i],ps[i]])
+  if len(B)<8:
+   o=sorted(range(len(B)),key=lambda i:(-B[i][2],B[i][0]));pr=[sg(B[i][2]) for i in o];ids=[B[i][0] for i in o]
+  else:
+   pa=[sg(F0+sum(ev(t,x) for t in T)) for x in rows]
+   o=sorted(range(len(B)),key=lambda i:(-pa[i],-B[i][1],B[i][0]));pr=[pa[i] for i in o];ids=[B[i][0] for i in o]
+  if dr<=-0.016 and sum(pr)<3.6 and max(pr)<0.65:return []
+  return ids[:ck(pr)]
+ except Exception:
+  return []
+def run(a,b):
+ try:
+  with open(a) as f:s=json.load(f)
+ except Exception:
+  s=None
+ r=solve(s) if s is not None else []
+ with open(b,"w") as f:f.write(json.dumps({"ranked":r}))
+if __name__=="__main__":
+ if len(sys.argv)>=3:run(sys.argv[1],sys.argv[2])
+ else:
+  os.makedirs("/output",exist_ok=True)
+  if os.path.isdir("/input"):
+   for fn in sorted(os.listdir("/input")):
+    if fn.endswith(".in") and os.path.isfile("/input/"+fn):run("/input/"+fn,"/output/"+fn[:-3]+".out")
